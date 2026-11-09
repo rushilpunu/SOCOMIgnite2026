@@ -2,7 +2,7 @@
 
 3D mapping of indoor rooms with an Intel RealSense D455 and Open3D. You record a slow sweep of a room, and the
 recording is turned into a coloured 3D mesh / point cloud (`.ply`). It runs fully offline.
-It's developed on an Ubuntu PC, and the target is an NVIDIA Jetson Orin Nano worn by the operator, controlled from the Pixel.
+Scans are recorded with the D455 on the Pixel (or a laptop) and built into models on an Ubuntu PC with an NVIDIA GPU.
 
 ## Setup (Ubuntu 22.04, x86_64)
 
@@ -128,7 +128,9 @@ $ADB install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 **Use.** Open *D455 Recorder*, plug in the camera, allow USB and camera access. Wait for READY (it shows the IMU rates, or NO IMU), then tap
-REC/STOP; the REC line counts IMU samples.
+REC/STOP; the REC line counts IMU samples. A banner at the top checks the scan live (green OK; amber/red: too little
+depth within 3 m, turning too fast, frames dropped, phone falling behind), and on STOP the app shows a verdict (GOOD /
+CHECK / LIKELY BAD, with times) and saves it as `quality.json` in the recording. It can't see walking speed: move slowly.
 Recordings go to `Android/data/com.socom.d455recorder/files/recordings/NNN_…` on the phone (~440 MB per minute).
 Copy one to the PC, renumbering so it doesn't clash with PC recordings:
 ```bash

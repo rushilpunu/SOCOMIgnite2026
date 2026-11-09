@@ -8,9 +8,10 @@ A wearable system for mapping indoor rooms in 3D after a raid, using depth-camer
 
 ## Hardware
 - **Depth camera:** Intel RealSense D455, connected over USB (must be USB 3 for full depth/color streams)
-- **Compute (future deployment target):** NVIDIA Jetson Orin Nano 8GB
+- **Compute:** ~~NVIDIA Jetson Orin Nano 8GB~~ dropped (user, 2026-11-09: the Jetson is no longer in use). Models are
+  built on a computer after the scan; in the field the phone app's scan check (`ScanQuality.kt`) is the only check
 - **Operator interface:** Pixel 9 Pro XL, connected over a local WiFi hotspot
-- **Dev machine:** Ubuntu 22.04 x86_64 PC with NVIDIA GPU, used for development before porting to the Jetson
+- **Dev machine:** Ubuntu 22.04 x86_64 PC with NVIDIA GPU (also where models are built)
 
 ## Software
 - **SDK:** librealsense2 from the RealSense AI apt repo (`librealsense.realsenseai.com`),
@@ -78,8 +79,7 @@ A wearable system for mapping indoor rooms in 3D after a raid, using depth-camer
 - `pyrealsense2` (pip) must match the apt SDK version: apt is 2.59.1 since the RTAB-Map install (2026-10-28), the `.venv` still has 2.58.4.
 
 ## Notes
-- Keep code portable to the Jetson (ARM64, JetPack/L4T). Avoid x86-only dependencies.
-- Open3D's pip wheels may not include RealSense support on every platform. Check this on the Jetson.
+- The Jetson is out (2026-11-09), so ARM64 portability is no longer required; still avoid needless x86-only deps.
 
 ## Status and handoff (2026-10-14)
 Work moves between the Windows laptop (recording; has the D455) and the Ubuntu tower (GPU). Claude Code sessions and
@@ -191,6 +191,11 @@ memory don't follow between machines, so this section is the handoff.
      frames: corrections interpolated across the window passes), hence the 20% gate. RTAB-Map: user judged its
      models worse than ours, dropped. IMU calibration (Intel rs-imu-calibration) started, stopped by the user before
      writing; nothing written to the camera. Scans + models copied to the partner's SSD (ADATA, README.txt there).
+   - **Scan check in the app (2026-11-09):** `ScanQuality.kt` (+ `ScanQualityTest`): live banner (share of depth in
+     0.3-3 m over 0.5 s, gyro turn rate, dropped frames, write queue) and a verdict GOOD / CHECK / LIKELY BAD on stop,
+     saved as `quality.json` in the recording. Replayed on old scans: 010/011/013 GOOD; 008/009/014 CHECK at 0:33 /
+     0:39 / 0:19, exactly where their tracking broke; 015 CHECK at 0:26. Can't see walking speed (008's real problem):
+     depth-change share didn't separate 008. Thresholds are first guesses: compare quality.json with the models.
    - **Next:** multi-room scan through a doorway with the new app (user's plan); floor levelling across rooms assumes
      one floor level (no stairs).
    - Live colour + depth preview, start/stop; record into the same folder layout as `capture.py` / `rgbd_io.py`
@@ -209,4 +214,4 @@ memory don't follow between machines, so this section is the handoff.
 3. Tape-measure check of 007 (room dimensions, a door, a table) against `view.py 7 --measure`.
 4. Multi-room / hallway scan ending at the start, to test loop closure over a longer path (blinds closed, walk slowly,
    keep features in view; may need `--voxel 0.02` or more `--block-count` memory).
-5. Later: live reconstruction on the Jetson, control from the Pixel over the hotspot; a fix for the frame-to-model bias.
+5. Later: a fix for the frame-to-model bias. (Live reconstruction on the Jetson is dropped: no Jetson.)

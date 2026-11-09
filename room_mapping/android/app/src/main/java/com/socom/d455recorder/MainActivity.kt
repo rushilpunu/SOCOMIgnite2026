@@ -38,6 +38,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import kotlin.concurrent.thread
+import kotlin.math.sqrt
 
 /**
  * D455 recorder: live colour | depth preview, tap REC to start/stop. Same settings and output as
@@ -48,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var colorView: ImageView
     private lateinit var depthView: ImageView
     private lateinit var statusText: TextView
+    private lateinit var banner: TextView       // live scan check (ScanQuality)
+    private lateinit var summaryText: TextView  // verdict of the last recording, until the next REC
     private lateinit var recButton: Button
 
     private var rsContext: RsContext? = null
@@ -57,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var imuWriter: FrameWriter? = null  // the recording IMU samples go to, if any
     private lateinit var recordingsRoot: File
     @Volatile private var imuText = ""
+    @Volatile private var turnRate = Float.NaN  // gyro |rate|, deg/s, smoothed over ~0.3 s; NaN without IMU
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,6 +75,10 @@ class MainActivity : AppCompatActivity() {
             isEnabled = false
             setOnClickListener { wantRecording = !wantRecording; updateButton() }
         }
+        banner = TextView(this).apply { setTextColor(Color.WHITE); textSize = 18f; setPadding(24, 8, 24, 8) }
+        summaryText = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 16f; setPadding(24, 8, 24, 8); visibility = android.view.View.GONE
+        }
         val images = LinearLayout(this).apply {
             addView(colorView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
             addView(depthView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
@@ -84,6 +92,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
+            addView(banner)
+            addView(summaryText)
             addView(images, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(bar)
         })
@@ -188,6 +198,8 @@ class MainActivity : AppCompatActivity() {
             val previewPx = IntArray(intr.width * intr.height)
             var frameIdx = 0L
             var lastNumber = -1
+            var quality = ScanQuality(FPS)   // per recording; between recordings a rolling one drives the banner
+            var recT0 = Double.NaN           // timestamp (ms) of the recording's first frame
 
             while (running) {
                 if (wantRecording && writer == null) {
@@ -196,11 +208,15 @@ class MainActivity : AppCompatActivity() {
                     imuWriter = writer
                     recStart = SystemClock.elapsedRealtime()
                     lastNumber = -1
+                    quality = ScanQuality(FPS)
+                    recT0 = Double.NaN
+                    runOnUiThread { summaryText.visibility = android.view.View.GONE }
                     Log.i(TAG, "recording to ${writer.folder}")
                 } else if (!wantRecording && writer != null) {
                     imuWriter = null
-                    finishRecording(writer, recStart)
+                    finishRecording(writer, recStart, quality)
                     writer = null
+                    quality = ScanQuality(FPS)
                 }
 
                 pipe.waitForFrames(5000).use { frames ->
@@ -220,7 +236,17 @@ class MainActivity : AppCompatActivity() {
                                     lastNumber = num
                                     w.add(depth, color, d.timestamp)
                                 }
+                                val share = ScanQuality.inRangeShare(depth, intr.width, intr.height, depthScale)
+                                val t = if (writer != null) {
+                                    if (recT0.isNaN()) recT0 = d.timestamp
+                                    (d.timestamp - recT0) / 1000.0
+                                } else {
+                                    if (frameIdx % (60L * FPS) == 0L) quality = ScanQuality(FPS)  // don't grow forever
+                                    frameIdx.toDouble() / FPS
+                                }
+                                val live = quality.frame(t, share, turnRate, writer?.dropped ?: 0, writer?.pending() ?: 0)
                                 if (frameIdx++ % PREVIEW_EVERY == 0L) {
+                                    showBanner(live)
                                     showPreview(depth, color, intr, depthScale, previewPx)
                                     setStatus(statusLine(writer, recStart))
                                 }
@@ -235,7 +261,7 @@ class MainActivity : AppCompatActivity() {
         } finally {
             imuWriter = null
             imu?.let { runCatching { it.stop() }; runCatching { it.closeSensor() } }
-            writer?.let { finishRecording(it, recStart) }
+            writer?.let { finishRecording(it, recStart, null) }
             runCatching { pipe.stop() }
             device?.close()
             align.close()
@@ -279,9 +305,13 @@ class MainActivity : AppCompatActivity() {
         motion.openSensor(listOf(gyro, accel))
         // Frames passed to the callback belong to librealsense: read them, don't close them
         motion.start(FrameCallback { frame ->
-            val w = imuWriter ?: return@FrameCallback
             val m = frame.`as`<MotionFrame>(Extension.MOTION_FRAME).motionData
-            w.addImu(frame.timestamp, if (frame.profile.type == StreamType.GYRO) 'g' else 'a', m.x, m.y, m.z)
+            val isGyro = frame.profile.type == StreamType.GYRO
+            if (isGyro) {  // turn rate for the live check, smoothed over ~0.3 s at 200 Hz
+                val rate = Math.toDegrees(sqrt((m.x * m.x + m.y * m.y + m.z * m.z).toDouble())).toFloat()
+                turnRate = if (turnRate.isNaN()) rate else turnRate + (rate - turnRate) / 60f
+            }
+            imuWriter?.addImu(frame.timestamp, if (isGyro) 'g' else 'a', m.x, m.y, m.z)
         })
         Log.i(TAG, "IMU: $info")
         return motion to info
@@ -301,13 +331,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun finishRecording(w: FrameWriter, recStart: Long) {
+    private fun finishRecording(w: FrameWriter, recStart: Long, quality: ScanQuality?) {
         val secs = (SystemClock.elapsedRealtime() - recStart) / 1000.0
         setStatus("Saving ${w.pending()} queued frames...")
         w.close()
+        quality?.summary()?.let { q ->
+            File(w.folder, "quality.json").writeText(q.json)
+            Log.i(TAG, "scan check: ${q.lines.joinToString(" | ")}")
+            runOnUiThread {
+                summaryText.text = "${w.folder.name}: " + q.lines.joinToString("\n")
+                summaryText.setBackgroundColor(LEVEL_COLORS.getValue(q.level))
+                summaryText.visibility = android.view.View.VISIBLE
+            }
+        }
         val mb = w.folder.walkTopDown().filter { it.isFile }.sumOf { it.length() } / 1e6
         setStatus("Saved ${w.folder.name}: ${w.count} frames, %.0f s, %.0f MB, dropped ${w.dropped}".format(secs, mb))
         Thread.sleep(1500)  // leave the summary up for a moment
+    }
+
+    private fun showBanner(live: ScanQuality.Live) = runOnUiThread {
+        banner.text = if (live.level == ScanQuality.Level.OK) "Scan check: OK" else live.message
+        banner.setBackgroundColor(LEVEL_COLORS.getValue(live.level))
     }
 
     private fun statusLine(w: FrameWriter?, recStart: Long): String {
@@ -346,6 +390,9 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val TAG = "D455Recorder"
+        val LEVEL_COLORS = mapOf(ScanQuality.Level.OK to Color.rgb(46, 125, 50),
+                                 ScanQuality.Level.CAUTION to Color.rgb(230, 140, 0),
+                                 ScanQuality.Level.BAD to Color.rgb(198, 40, 40))
         const val DEPTH_W = 848   // D455's best-quality depth mode
         const val DEPTH_H = 480
         const val COLOR_W = 848   // same size as depth, which is aligned to it
